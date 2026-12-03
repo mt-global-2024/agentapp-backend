@@ -1,0 +1,12 @@
+services:
+  - type: web
+    name: gs3-itax-mobile-backend
+    env: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: NODE_VERSION
+        value: 20.19.0
+      - key: GOOGLE_APPLICATION_CREDENTIALS
+        value: service-account.json

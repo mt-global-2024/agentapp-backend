@@ -1,0 +1,19 @@
+node_modules/
+
+# local env files
+.env
+# ignore service account jsons and other private keys
+*.json
+service-account.json
+
+
+!*.example.json
+*.pem
+*.p12
+.vscode
+.vscode/
+.idea
+.idea/
+
+routes/backup/
+testGroupLoan.js
