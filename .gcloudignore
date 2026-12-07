@@ -1,0 +1,13 @@
+node_modules/
+**/node_modules/
+routes/backup/
+testGroupLoan.js
+.git
+.idea/
+.vscode/
+.env
+service-account.json
+*-firebase-adminsdk-*.json
+*.pem
+*.p12
+cloudbuild.yaml

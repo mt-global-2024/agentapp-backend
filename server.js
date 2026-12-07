@@ -11,6 +11,8 @@ admin.initializeApp();
 const app = express();
 const PORT = process.env.PORT || 5001;
 
+app.set('trust proxy', 1);
+
 // CORS Support for Web & Local Development
 app.use((req, res, next) => {
   res.header("Access-Control-Allow-Origin", "*");
@@ -41,13 +43,15 @@ app.get('/health', (req, res) => {
 });
 
 app.post('*', function (req, res, next){
-  let uid = req.body.uid;
-  if (!uid && req.body.cstAuthToken) {
+  const body = req.body || {};
+  let uid = body.uid;
+  if (!uid && body.cstAuthToken) {
     try {
-      const decoded = jwt.decode(req.body.cstAuthToken);
+      const decoded = jwt.decode(body.cstAuthToken);
       if (decoded && decoded.uid) {
         uid = decoded.uid;
-        req.body.uid = uid;
+        body.uid = uid;
+        req.body = body;
       }
     } catch (e) {
       console.error('Failed to decode token in server.js:', e.message);
@@ -97,6 +101,6 @@ app.all('*', function (req, res){
   res.sendStatus(403);
 });
 
-app.listen(PORT, function() {
-  console.log(`Server started on http://localhost:${PORT}`);
+app.listen(PORT, '0.0.0.0', function() {
+  console.log(`Server started on http://0.0.0.0:${PORT}`);
 });

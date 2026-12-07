@@ -1,0 +1,20 @@
+# Exclude local dependencies and backups
+node_modules/
+**/node_modules/
+routes/backup/
+testGroupLoan.js
+
+# Exclude local secrets, env, and git/IDE configs
+.git
+.github
+.idea/
+.vscode/
+.env
+service-account.json
+*-firebase-adminsdk-*.json
+*.pem
+*.p12
+.gitignore
+.dockerignore
+.gcloudignore
+cloudbuild.yaml

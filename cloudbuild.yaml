@@ -1,0 +1,49 @@
+steps:
+  # 0. Ensure Artifact Registry repository exists in Mumbai (asia-south1)
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    entrypoint: 'bash'
+    args:
+      - '-c'
+      - |
+        gcloud artifacts repositories describe $_AR_REPOSITORY --location=$_DEPLOY_REGION || \
+        gcloud artifacts repositories create $_AR_REPOSITORY --repository-format=docker --location=$_DEPLOY_REGION --description="Docker repository for $_AR_REPOSITORY"
+
+  # 1. Build the image using Google Cloud Buildpacks
+  - name: 'gcr.io/k8s-skaffold/pack'
+    entrypoint: 'pack'
+    args:
+      - 'build'
+      - '$_DEPLOY_REGION-docker.pkg.dev/$PROJECT_ID/$_AR_REPOSITORY/$_SERVICE_NAME:latest'
+      - '--path'
+      - '.'
+      - '--builder'
+      - 'gcr.io/buildpacks/builder:v1'
+      - '--env'
+      - 'GOOGLE_NODEJS_VERSION=22.x'
+      - '--publish'
+    env:
+      - 'DOCKER_API_VERSION=1.41'
+
+  # 2. Deploy latest image to Cloud Run (Mumbai Region: asia-south1)
+  - name: 'gcr.io/google.com/cloudsdktool/cloud-sdk'
+    entrypoint: 'gcloud'
+    args:
+      - 'run'
+      - 'deploy'
+      - '$_SERVICE_NAME'
+      - '--image'
+      - '$_DEPLOY_REGION-docker.pkg.dev/$PROJECT_ID/$_AR_REPOSITORY/$_SERVICE_NAME:latest'
+      - '--region'
+      - '$_DEPLOY_REGION'
+      - '--platform'
+      - 'managed'
+      - '--allow-unauthenticated'
+
+timeout: '1200s'
+options:
+  logging: CLOUD_LOGGING_ONLY
+
+substitutions:
+  _DEPLOY_REGION: 'asia-south1'
+  _AR_REPOSITORY: 'mt-global-app'
+  _SERVICE_NAME: 'mt-global-agent-server'
