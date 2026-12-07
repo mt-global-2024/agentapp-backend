@@ -17,9 +17,9 @@ steps:
       - '--path'
       - '.'
       - '--builder'
-      - 'gcr.io/buildpacks/builder:v1'
+      - 'gcr.io/buildpacks/builder:google-22'
       - '--env'
-      - 'GOOGLE_NODEJS_VERSION=22.x'
+      - 'GOOGLE_NODEJS_VERSION=22.x.x'
       - '--publish'
     env:
       - 'DOCKER_API_VERSION=1.41'
