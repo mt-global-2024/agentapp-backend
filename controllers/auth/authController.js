@@ -109,9 +109,9 @@ class AuthController {
     async getAppVersion(req, res) {
         res.send({
             message: 'success',
-            minBuildNumber: 16, // Force update if app build number is less than this
+            minBuildNumber: 1, // Force update if app build number is less than this
             latestVersion: '1.1.0', // Updated to force the new major/minor release
-            updateUrl: 'https://play.google.com/store/apps/details?id=in.co.eadmin.gs3_itax_agent_app'
+            updateUrl: 'https://play.google.com/store/apps/details?id=com.mtglobal.officer'
         });
     }
 }
