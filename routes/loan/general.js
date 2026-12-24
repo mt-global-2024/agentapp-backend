@@ -8,5 +8,9 @@ router.post('/get-accounts-details', (req, res) => loanController.getAccountsDet
 router.post('/get-active-loan', (req, res) => loanController.getActiveLoans(req, res));
 router.post('/get-loan-application-status', (req, res) => loanController.getLoanApplicationStatus(req, res));
 router.post('/get-account-for-dropdown', (req, res) => loanController.getAccountForDropdown(req, res));
+router.post('/get-plans', (req, res) => loanController.getPlans(req, res));
+router.post('/calculate-emi', (req, res) => loanController.calculateEMI(req, res));
+router.post('/apply-loan', (req, res) => loanController.applyLoan(req, res));
+router.post('/check-member-loan', (req, res) => loanController.checkMemberLoan(req, res));
 
 module.exports = router;

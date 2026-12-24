@@ -1,6 +1,7 @@
 const admin = require("firebase-admin");
 const db = admin.firestore();
 const { getSystemDate, getISTISOString, getISTTransactionPrefix } = require('../../routes/helper/dateHelper');
+const { formatIteratorId, getNextIteratorValue, buildSavingsAccountNumber } = require('../../utils/iteratorHelper');
 
 class DepositService {
     async getAccountTypes(bankId) {
@@ -23,6 +24,8 @@ class DepositService {
                     applicants: Array.isArray(data.applicants) ? data.applicants.join(', ') : "",
                     balance: Number(data.balance || 0),
                     openingDate: String(data.openingDate || ""),
+                    schemeName: String(data.planDetails?.schemeName || data.schemeName || 'Savings'),
+                    status: String(data.status || 'Active'),
                 });
             }
         });
@@ -50,29 +53,47 @@ class DepositService {
 
         const accountTransactions = await db.collection(bankId).doc('accounts').collection(type).doc(accountNumber).collection('transaction').get();
         accountTransactions.forEach(doc => {
+            const txData = doc.data();
+            const rawCreatedAt = txData.createdAt || txData.timestamp || '';
+            const createdAtStr = rawCreatedAt && typeof rawCreatedAt.toDate === 'function'
+                ? rawCreatedAt.toDate().toISOString()
+                : String(rawCreatedAt || '');
             transactions.push({
-                date: String(doc.data().date),
-                amount: Number(doc.data().amount),
-                updatedBalance: Number(doc.data().balance) + (doc.data().type === 'credit' ? 1 : -1) * Number(doc.data().amount),
-                description: String(doc.data().narration),
-                type: String(doc.data().type),
-                method: String(doc.data().method),
+                date: String(txData.transactionDate || txData.entryDate || txData.date || createdAtStr || ''),
+                createdAt: createdAtStr,
+                amount: Number(txData.amount || 0),
+                updatedBalance: Number(txData.balance || 0) + (txData.type === 'credit' ? 1 : -1) * Number(txData.amount || 0),
+                description: String(txData.narration || txData.description || ''),
+                type: String(txData.type || ''),
+                method: String(txData.method || ''),
+                status: String(txData.status || 'authorized'),
                 transactionId: String(doc.id),
             });
         });
+        transactions.sort((a, b) => String(b.date || b.transactionId).localeCompare(String(a.date || a.transactionId)));
 
-        const kycInfo = await db.collection(bankId).doc('kyc').collection('member-kyc').doc(accountSnapshot.data().applicants[0]).get();
+        const accData = accountSnapshot.data();
+        const kycInfo = await db.collection(bankId).doc('kyc').collection('member-kyc').doc(accData.applicants[0]).get();
+        const kycData = kycInfo.exists ? kycInfo.data() : {};
+        const planDetails = accData.planDetails || {};
 
         return {
             accountNumber: String(accountSnapshot.id),
-            accountType: String(accountSnapshot.data().accountType || type || ""),
-            applicants: Array.isArray(accountSnapshot.data().applicants) ? accountSnapshot.data().applicants.join(', ') : "",
-            balance: Number(accountSnapshot.data().balance || 0),
-            openingDate: String(accountSnapshot.data().openingDate || ""),
-            name: kycInfo.data().name,
-            phone: `${kycInfo.data().phone}`,
-            address: kycInfo.data().address,
-            uuid: kycInfo.data().uuid,
+            accountType: String(accData.accountType || type || ""),
+            applicants: Array.isArray(accData.applicants) ? accData.applicants.join(', ') : "",
+            schemeName: planDetails.schemeName || accData.schemeName || 'Savings',
+            interestRate: Number(planDetails.annualInterestRate || accData.annualInterestRate || 0),
+            balance: Number(accData.balance || 0),
+            openingDate: String(accData.openingDate || ""),
+            nextInterestDate: String(accData.nextInterestDate || "-"),
+            status: String(accData.status || 'Active'),
+            name: kycData.name || '-',
+            fatherName: kycData.guardian || '-',
+            dob: String(kycData.dob || '-'),
+            email: kycData.email || '-',
+            phone: `${kycData.phone || '-'}`,
+            address: kycData.address || '-',
+            uuid: kycData.uuid || '',
             transactions: transactions,
         };
     }
@@ -183,12 +204,23 @@ class DepositService {
         return [applicableAccount];
     }
 
+    async checkMemberSavings(bankId, memberId) {
+        const existingSnap = await db.collection(bankId).doc("accounts").collection("savings")
+            .where("applicants", "array-contains", memberId)
+            .where("closed", "==", false)
+            .get();
+        if (!existingSnap.empty) {
+            return { exists: true, accountNumber: existingSnap.docs[0].id };
+        }
+        return { exists: false };
+    }
+
     async createDepositAccount(bankId, reqBody, userEmail) {
         const {
             memberId,
             accountType,
-            depositAmount,
-            openingFees,
+            depositAmount = 0,
+            openingFees = 0,
             openingDate,
             schemeName,
             schemeCode,
@@ -198,6 +230,18 @@ class DepositService {
         const systemDate = getSystemDate();
         let createdAccountNumber = '';
 
+        if (accountType === "savings") {
+            const existing = await this.checkMemberSavings(bankId, memberId);
+            if (existing.exists) {
+                throw new Error(`Member (${memberId}) already has an active savings account (${existing.accountNumber}).`);
+            }
+        }
+
+        const mainBranchRef = db.collection("admin").doc("organization").collection("banks").doc(bankId);
+        const mainBranchInfo = await mainBranchRef.get();
+        const planBankId = (mainBranchInfo.exists && mainBranchInfo.data()?.mainBranchId) || bankId;
+        const planDocName = accountType === "savings" ? "savings" : "deposit";
+
         await db.runTransaction(async (t) => {
             const { glCode, glHead } = this._accountGlCode(accountType, "", false);
 
@@ -205,7 +249,7 @@ class DepositService {
             const iteratorRef = db.collection(bankId).doc("admin").collection("iterator").doc(typeIdentifier);
             const piRef = db.collection(bankId).doc("admin").collection("transIterator").doc(systemDate);
             const kycRef = db.collection(bankId).doc("kyc").collection("member-kyc").doc(memberId);
-            const planDocRef = db.collection(bankId).doc("admin").collection("service-plan").doc("deposit");
+            const planDocRef = db.collection(planBankId).doc("admin").collection("service-plan").doc(planDocName);
 
             const [iteratorInfo, piInfo, kycInfo, planDoc] = await Promise.all([
                 t.get(iteratorRef),
@@ -218,36 +262,78 @@ class DepositService {
             if (!kycInfo.exists) throw new Error("Member KYC not found.");
             if (!planDoc.exists) throw new Error("Service plan document not found.");
 
-            const accountNumber = `${iteratorInfo.data().prefix || ""}${parseInt(iteratorInfo.data().value)}`;
+            const iteratorData = iteratorInfo.data();
+            const accountNumber = accountType === "savings"
+                ? buildSavingsAccountNumber(iteratorData, memberId)
+                : formatIteratorId(iteratorData);
             createdAccountNumber = accountNumber;
             const transactionId = piInfo.exists ? parseInt(piInfo.data().value) + 1 : getISTTransactionPrefix() + 1;
 
             const selectedPlan = planDoc.data()[schemeCode];
             if (!selectedPlan) throw new Error(`Plan "${schemeCode}" not found.`);
 
-            await t.update(iteratorRef, { value: parseInt(iteratorInfo.data().value) + 1, isUsed: true });
+            const accountRef = db.collection(bankId).doc("accounts").collection(accountType).doc(accountNumber);
+            if (accountType === "savings") {
+                const existingDoc = await t.get(accountRef);
+                if (existingDoc.exists) {
+                    throw new Error(`Savings account (${accountNumber}) already exists for member ${memberId}.`);
+                }
+                await t.update(iteratorRef, { isUsed: true });
+            } else {
+                await t.update(iteratorRef, {
+                    value: getNextIteratorValue(iteratorData, (parseInt(iteratorData.value, 10) || 1) + 1),
+                    isUsed: true
+                });
+            }
             await t.set(piRef, { value: transactionId });
 
-            const accountRef = db.collection(bankId).doc("accounts").collection(accountType).doc(accountNumber);
+            const isSavings = accountType === "savings";
+            const numericDeposit = Number(depositAmount || 0);
+            const numericOpeningFees = Number(openingFees || 0);
 
             const baseAccountData = {
                 account: accountNumber,
-                balance: depositAmount,
+                balance: isSavings ? 0 : numericDeposit,
                 accountType,
                 openingDate,
-                openingAmount: openingFees,
+                openingAmount: isSavings ? 0 : numericOpeningFees,
+                openingFees: isSavings ? 0 : numericOpeningFees,
                 applicants: [memberId],
+                memberNo: memberId,
+                cif: memberId,
+                memberId: memberId,
+                modeOfOperation: 'single',
                 associatedEmployee: kycInfo.data().associatedEmployee || null,
                 planDetails: selectedPlan,
+                status: 'Active',
                 closed: false,
                 createdAt: getISTISOString(),
                 updatedAt: getISTISOString(),
                 author: userEmail || "mobile-app",
             };
 
+            if (isSavings) {
+                const frequency = String(selectedPlan.interestPayout || selectedPlan.payoutFrequency || 'quarterly').toLowerCase();
+                let intervalMonths = 3;
+                if (frequency === 'monthly') intervalMonths = 1;
+                else if (frequency === 'half-yearly' || frequency === 'halfyearly') intervalMonths = 6;
+                else if (frequency === 'yearly' || frequency === 'annual') intervalMonths = 12;
+
+                let nextDateStr = openingDate;
+                if (openingDate && openingDate.includes('-')) {
+                    const [y, m, d] = openingDate.split('-').map(Number);
+                    const initNextDate = new Date(y, m - 1, d);
+                    initNextDate.setMonth(initNextDate.getMonth() + intervalMonths);
+                    nextDateStr = `${initNextDate.getFullYear()}-${String(initNextDate.getMonth() + 1).padStart(2, '0')}-${String(initNextDate.getDate()).padStart(2, '0')}`;
+                }
+                baseAccountData.lastInterestDate = openingDate;
+                baseAccountData.nextInterestDate = nextDateStr;
+                baseAccountData.totalInterestEarned = 0;
+            }
+
             t.set(accountRef, baseAccountData);
 
-            if (depositAmount > 0) {
+            if (!isSavings && numericDeposit > 0) {
                 const transactionRef = db.collection(bankId).doc("pi").collection("deposit").doc(`${transactionId}.1`);
                 t.set(transactionRef, {
                     transactionId: transactionId.toString(),
@@ -333,6 +419,66 @@ class DepositService {
             phone: kycInfo.exists ? `${kycInfo.data().phone}` : "",
             uuid: kycInfo.exists ? kycInfo.data().uuid : "",
         };
+    }
+
+    async submitSavingsTransaction(bankId, reqBody) {
+        const { accountNumber, type, amount, narration, method, uid } = reqBody;
+        const transDate = getSystemDate();
+        const numericAmount = parseFloat(amount);
+
+        if (!accountNumber || !['credit', 'debit'].includes(type) || isNaN(numericAmount) || numericAmount <= 0) {
+            throw new Error('Valid accountNumber, type (credit/debit), and positive amount are required.');
+        }
+
+        const accountRef = db.collection(bankId).doc('accounts').collection('savings').doc(accountNumber);
+        const accountInfo = await accountRef.get();
+        if (!accountInfo.exists) throw new Error('Savings account not found.');
+
+        const accountData = accountInfo.data();
+        if (type === 'debit' && numericAmount > parseFloat(accountData.balance || 0)) {
+            throw new Error(`Insufficient balance! Available: ₹${parseFloat(accountData.balance || 0).toFixed(2)}`);
+        }
+
+        const mainApplicantId = accountData.applicants?.[0] || accountData.memberNo || accountData.cif || accountData.memberId || '';
+        let memberName = accountData.name || accountData.memberName || 'Member';
+        if (mainApplicantId) {
+            const kycDoc = await db.collection(bankId).doc('kyc').collection('member-kyc').doc(mainApplicantId).get();
+            if (kycDoc.exists && kycDoc.data().name) memberName = kycDoc.data().name;
+        }
+
+        const prefix = getISTTransactionPrefix();
+        const lastIdRef = db.collection(bankId).doc('metadata').collection('transaction-ids').doc('savings-' + prefix);
+
+        let nextId = '';
+        await db.runTransaction(async (t) => {
+            const lastIdDoc = await t.get(lastIdRef);
+            const counter = (lastIdDoc.exists ? lastIdDoc.data().value : 0) + 1;
+            nextId = String(prefix) + String(counter);
+
+            const transactionData = {
+                id: nextId,
+                transactionDate: transDate,
+                name: memberName,
+                type,
+                transactionType: 'Savings',
+                amount: numericAmount,
+                narration: narration || (type === 'credit' ? 'Savings Deposit' : 'Savings Withdrawal'),
+                status: 'pending',
+                createdBy: uid || 'mobile-app',
+                createdAt: getISTISOString(),
+                updatedAt: getISTISOString(),
+                account: accountNumber,
+                accountType: 'savings',
+                method: (method || 'cash').toLowerCase(),
+                bankBalance: (method || '').toLowerCase() === 'bank',
+            };
+
+            const transactionRef = accountRef.collection('transaction').doc(nextId);
+            t.set(transactionRef, transactionData);
+            t.set(lastIdRef, { value: counter });
+        });
+
+        return nextId;
     }
 
     async createTransaction(bankId, reqBody) {
