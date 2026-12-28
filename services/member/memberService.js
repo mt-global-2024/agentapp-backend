@@ -13,8 +13,14 @@ class MemberService {
             return;
         }
         try {
-            const projectId = process.env.GCLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID || admin.app().options.projectId;
-            if (!projectId) return;
+            let projectId = process.env.GCLOUD_PROJECT || process.env.FIREBASE_PROJECT_ID || process.env.GCP_PROJECT_ID || admin.app().options.projectId;
+            if (!projectId) {
+                try {
+                    const { GoogleAuth } = require('google-auth-library');
+                    projectId = await new GoogleAuth().getProjectId();
+                } catch (_) {}
+            }
+            projectId = projectId || 'mt-global-foundation';
             const bucket = admin.storage().bucket(`${projectId}.firebasestorage.app`);
             const tempPrefix = `temp/${bankId || 'global'}/member-image-assets/${tempIdentifier}/`;
             const [files] = await bucket.getFiles({ prefix: tempPrefix });

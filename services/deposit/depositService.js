@@ -422,7 +422,7 @@ class DepositService {
     }
 
     async submitSavingsTransaction(bankId, reqBody) {
-        const { accountNumber, type, amount, narration, method, uid } = reqBody;
+        const { accountNumber, type, amount, narration, method, bankAccountId, bankName, bankAccountNumber, uid } = reqBody;
         const transDate = getSystemDate();
         const numericAmount = parseFloat(amount);
 
@@ -471,6 +471,13 @@ class DepositService {
                 accountType: 'savings',
                 method: (method || 'cash').toLowerCase(),
                 bankBalance: (method || '').toLowerCase() === 'bank',
+                ...((method || '').toLowerCase() === 'bank' && bankAccountId
+                    ? {
+                        bankAccountId: String(bankAccountId),
+                        bankName: String(bankName || ''),
+                        bankAccountNumber: String(bankAccountNumber || ''),
+                    }
+                    : {}),
             };
 
             const transactionRef = accountRef.collection('transaction').doc(nextId);

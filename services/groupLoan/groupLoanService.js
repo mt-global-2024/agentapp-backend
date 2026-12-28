@@ -370,7 +370,8 @@ class GroupLoanService {
     }
 
     async createTransaction(bankId, reqBody) {
-        const { accountNumber, amount, description, uid, gpsLocation } = reqBody;
+        const { accountNumber, amount, description, method, bankAccountId, bankName, bankAccountNumber, uid, gpsLocation } = reqBody;
+        const normalizedMethod = (method || 'cash').toLowerCase() === 'bank' ? 'bank' : 'cash';
         const date = getSystemDate();
 
         return await db.runTransaction(async (t) => {
@@ -408,7 +409,14 @@ class GroupLoanService {
                 phone: "",
                 amount: Number(amount),
                 description: description,
-                method: 'cash',
+                method: normalizedMethod,
+                ...(normalizedMethod === 'bank' && bankAccountId
+                    ? {
+                        bankAccountId: String(bankAccountId),
+                        bankName: String(bankName || ''),
+                        bankAccountNumber: String(bankAccountNumber || ''),
+                    }
+                    : {}),
                 date: date,
                 createdAt: getISTISOString(),
                 type: 'credit',
