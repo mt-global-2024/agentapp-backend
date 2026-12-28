@@ -114,10 +114,10 @@ class DemandSheetService {
             const loan = doc.data();
             const accountNo = String(doc.id);
 
-            // Filter out closed or rejected accounts
+            // Filter out closed, pending, approved (undisbursed), or rejected accounts
             const isClosed = loan.closed === true || loan.closed === 'true';
             if (isClosed) continue;
-            if (['pending', 'reject'].includes(loan.status)) continue;
+            if (['pending', 'approve', 'reject'].includes(loan.status)) continue;
 
             // Filter by EMI frequency mode if specified
             const emiFreq = (loan.planDetails?.emiInterval || loan.planDetails?.emiMode || loan.emiMode || 'monthly').toString().toLowerCase();
@@ -262,7 +262,7 @@ class DemandSheetService {
 
             const isClosed = loan.closed === true || loan.closed === 'true';
             if (isClosed) continue;
-            if (['pending', 'reject'].includes(loan.status)) continue;
+            if (loan.status !== 'disbursed') continue;
 
             const emiFreq = (loan.planDetails?.emiMode || loan.emiMode || 'monthly').toString().toLowerCase();
             if (requestedLoanType && !emiFreq.includes(requestedLoanType.toLowerCase())) continue;
@@ -312,26 +312,30 @@ class DemandSheetService {
                     }
                 }
 
-                // Resolve Group Name and Contact
+                // Resolve Member Name, Group Name and Contact
                 const groupName = loan.groupName || 'Group Loan';
+                let memberName = (loan.memberName || loan.name || '').toString().trim();
                 let contactPhone = 'N/A';
                 let contactMemberId = '';
 
                 if (Array.isArray(loan.memberData) && loan.memberData.length > 0) {
                     const headMember = loan.memberData.find(m => m.isGroupHead) || loan.memberData[0];
+                    memberName = (headMember.name || headMember.memberName || memberName || '').toString().trim();
                     contactPhone = headMember.phone || headMember.mobile || 'N/A';
-                    contactMemberId = headMember.id || headMember.memberId || headMember.kyc || '';
+                    contactMemberId = String(headMember.id || headMember.memberId || headMember.kyc || '').trim();
                 }
 
-                if (contactPhone === 'N/A' && contactMemberId) {
-                    missingKycIds.add(String(contactMemberId));
+                if ((contactPhone === 'N/A' || !memberName) && contactMemberId) {
+                    missingKycIds.add(contactMemberId);
                 }
 
                 demandRows.push({
                     accountNumber: accountNo,
                     accountType: 'group-loan',
-                    clientId: loan.groupId || contactMemberId || '-',
-                    clientName: groupName,
+                    clientId: contactMemberId || loan.groupId || '-',
+                    clientName: memberName || groupName,
+                    memberId: contactMemberId,
+                    memberName: memberName || groupName,
                     phone: contactPhone,
                     clientPhone: contactPhone,
                     loanAmount: parseFloat(loan.disbursement || loan.loanAmount || loan.amount || 0),
@@ -356,8 +360,12 @@ class DemandSheetService {
         if (missingKycIds.size > 0) {
             const kycMap = await this.batchFetchMemberKyc(bankId, Array.from(missingKycIds));
             demandRows.forEach(row => {
-                const kyc = kycMap[row.clientId];
+                const kyc = kycMap[row.memberId] || kycMap[row.clientId];
                 if (kyc) {
+                    if ((!row.memberName || row.memberName === row.groupName) && kyc.name) {
+                        row.clientName = kyc.name;
+                        row.memberName = kyc.name;
+                    }
                     const rawP = kyc.phone || row.phone;
                     const p10 = extract10DigitPhone(rawP);
                     row.phone = p10 || row.phone;

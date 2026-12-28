@@ -102,6 +102,20 @@ class DepositController {
         }
     }
 
+    async checkMemberSavings(req, res) {
+        const bankId = req.bankId;
+        const { memberId } = req.body;
+        if (!memberId) {
+            return res.status(400).send({ success: false, message: "memberId is required." });
+        }
+        try {
+            const result = await depositService.checkMemberSavings(bankId, memberId);
+            return res.send({ success: true, ...result });
+        } catch (e) {
+            return res.status(500).send({ success: false, message: e.message });
+        }
+    }
+
     async createDepositAccount(req, res) {
         const bankId = req.bankId;
         const {
@@ -115,13 +129,14 @@ class DepositController {
             memberName,
         } = req.body;
 
-        if (!memberId || !accountType || !depositAmount || !openingFees || !openingDate || !schemeName || !schemeCode || !memberName) {
+        const isSavings = accountType === "savings";
+        if (!memberId || !accountType || !openingDate || !schemeName || !schemeCode || !memberName) {
             return res.status(400).send({
                 message: "Please provide all required fields.",
             });
         }
 
-        if (typeof depositAmount !== "number" || depositAmount <= 0) {
+        if (!isSavings && (depositAmount === undefined || openingFees === undefined || typeof depositAmount !== "number" || depositAmount <= 0)) {
             return res.status(400).send({
                 message: "Invalid deposit amount. Must be a positive number.",
             });
@@ -131,7 +146,7 @@ class DepositController {
             const accountNumber = await depositService.createDepositAccount(
                 bankId,
                 req.body,
-                req.email || "mobile-app"
+                req.uid || req.email || "mobile-app"
             );
 
             return res.send({ success: true, message: "Account created successfully.", accountNumber });
@@ -185,6 +200,26 @@ class DepositController {
         } catch (e) {
             console.error('Error:', e);
             res.send({ message: 'request rejected' });
+        }
+    }
+
+    async submitSavingsTransaction(req, res) {
+        const bankId = req.bankId;
+        try {
+            const transactionId = await depositService.submitSavingsTransaction(bankId, {
+                ...req.body,
+                uid: req.uid,
+            });
+            return res.send({
+                success: true,
+                message: `Transaction ${transactionId} submitted for approval.`,
+                transactionId,
+            });
+        } catch (e) {
+            return res.status(400).send({
+                success: false,
+                message: e.message || 'Failed to submit savings transaction',
+            });
         }
     }
 

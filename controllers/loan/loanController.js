@@ -1,4 +1,5 @@
 const loanService = require('../../services/loan/loanService');
+const loanCalculateService = require('../../services/loan/loanCalculateService');
 const depositService = require('../../services/deposit/depositService');
 const groupLoanService = require('../../services/groupLoan/groupLoanService');
 
@@ -20,7 +21,9 @@ class LoanController {
     async getAllAccounts(req, res) {
         try {
             const bankId = req.bankId;
-            const accounts = await loanService.getAllAccounts(bankId);
+            const employeeId = req.uid;
+            const statusFilter = (req.body.status || 'active').toString().toLowerCase();
+            const accounts = await loanService.getAllAccounts(bankId, employeeId, statusFilter);
             res.send({
                 message: "success",
                 data: accounts,
@@ -104,6 +107,83 @@ class LoanController {
                 message: "Server error",
                 error: err.message,
             });
+        }
+    }
+
+    async getPlans(req, res) {
+        try {
+            const bankId = req.bankId;
+            const loanType = (req.body.loanType || 'loan').toString();
+            const plans = await loanService.getPlans(bankId, loanType);
+            return res.status(200).send({
+                success: true,
+                plans,
+            });
+        } catch (e) {
+            console.error('Error fetching loan plans:', e);
+            return res.status(500).send({ success: false, error: 'Failed to load loan plans.' });
+        }
+    }
+
+    async calculateEMI(req, res) {
+        try {
+            const { loanAmount } = req.body;
+            if (!loanAmount) {
+                return res.status(400).send({ success: false, error: 'Loan Amount is required.' });
+            }
+
+            const result = loanCalculateService.calculatePlan(req.body);
+            const charges = loanCalculateService.calculateCharges(parseFloat(loanAmount), req.body);
+
+            return res.status(200).send({
+                success: true,
+                ...result,
+                ...charges,
+            });
+        } catch (error) {
+            console.error('Calculation Controller Error:', error);
+            return res.status(400).send({
+                success: false,
+                error: error.message || 'Failed to calculate EMI. Please check your inputs.',
+            });
+        }
+    }
+
+    async applyLoan(req, res) {
+        const bankId = req.bankId;
+        const employeeId = req.uid;
+        try {
+            const result = await loanService.submitLoanApplication(bankId, employeeId, req.body);
+            return res.status(200).send({
+                success: true,
+                message: `Loan application submitted successfully with Account Number ${result.accountNumber}`,
+                accountNumber: result.accountNumber,
+            });
+        } catch (error) {
+            console.error('Apply Loan Error:', error);
+            return res.status(400).send({
+                success: false,
+                error: error.message || 'Failed to submit loan application.',
+            });
+        }
+    }
+
+    async checkMemberLoan(req, res) {
+        const bankId = req.bankId;
+        const memberId = (req.body.memberId || '').toString().trim();
+        if (!memberId) {
+            return res.status(400).send({ success: false, error: 'memberId is required.' });
+        }
+        try {
+            const openLoan = await loanService.findOpenLoanForMember(bankId, memberId);
+            return res.status(200).send({
+                success: true,
+                hasOpenLoan: Boolean(openLoan),
+                openLoan: openLoan || null,
+            });
+        } catch (error) {
+            console.error('Check Member Loan Error:', error);
+            return res.status(500).send({ success: false, error: 'Failed to check member loans.' });
         }
     }
 

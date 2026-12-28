@@ -149,6 +149,23 @@ class ReportService {
 
         const allGroupLoanTransactions = [];
 
+        const accountDataList = [];
+        const memberNameByAccount = {};
+        const accountsSnapshot = await db.collection(bankId)
+            .doc("accounts")
+            .collection('group-loan')
+            .get();
+
+        accountsSnapshot.forEach(doc => {
+            const acc = { id: doc.id, ...doc.data() };
+            accountDataList.push(acc);
+            const members = Array.isArray(acc.memberData) ? acc.memberData : [];
+            const first = members.find(m => m.isGroupHead) || members[0];
+            if (first && (first.name || first.memberName)) {
+                memberNameByAccount[doc.id] = String(first.name || first.memberName);
+            }
+        });
+
         const pendingSnapshot = await db.collection(bankId)
             .doc("app-transaction")
             .collection("group-loan")
@@ -157,9 +174,10 @@ class ReportService {
 
         pendingSnapshot.forEach(doc => {
             const data = doc.data();
+            const acNo = String(data.account || data.accountNumber);
             allGroupLoanTransactions.push({
-                name: data.name,
-                accountNumber: String(data.account || data.accountNumber),
+                name: memberNameByAccount[acNo] || data.name || "Member",
+                accountNumber: acNo,
                 amount: Number(data.amount),
                 date: data.createdAt || data.date,
                 description: data.description || "Group Loan Repayment",
@@ -169,16 +187,6 @@ class ReportService {
                 type: "credit",
                 accountType: 'Group Loan',
             });
-        });
-
-        const accountDataList = [];
-        const accountsSnapshot = await db.collection(bankId)
-            .doc("accounts")
-            .collection('group-loan')
-            .get();
-
-        accountsSnapshot.forEach(doc => {
-            accountDataList.push({ id: doc.id, ...doc.data() });
         });
 
         const transactionQueries = accountDataList.map(account => 
@@ -201,7 +209,7 @@ class ReportService {
                 
                 if (creator === targetEmail || data.createdBy === uid) {
                     allGroupLoanTransactions.push({
-                        name: data.name || "Member",
+                        name: memberNameByAccount[acNo] || data.name || "Member",
                         accountNumber: acNo,
                         amount: Number(data.amount),
                         date: data.createdAt || data.entryDate || data.date,
@@ -317,16 +325,37 @@ class ReportService {
             .where('createdBy', '==', uid)
             .get();
 
+        const groupAccNumbers = new Set();
+        groupLoanTransSnapshot.forEach(doc => {
+            const d = doc.data();
+            const ac = String(d.account || d.accountNumber || '');
+            if (ac) groupAccNumbers.add(ac);
+        });
+        const recentGroupMemberMap = {};
+        await Promise.all(Array.from(groupAccNumbers).map(async (ac) => {
+            const snap = await db.collection(bankId).doc("accounts").collection("group-loan").doc(ac).get();
+            if (snap.exists) {
+                const members = Array.isArray(snap.data().memberData) ? snap.data().memberData : [];
+                const first = members.find(m => m.isGroupHead) || members[0];
+                if (first && (first.name || first.memberName)) {
+                    recentGroupMemberMap[ac] = String(first.name || first.memberName);
+                }
+            }
+        }));
+
         let tempLoans = [];
         const processLoanData = (doc, defaultType) => {
             const data = doc.data();
             const transactionId = data.transactionId || String(doc.id);
+            const acNo = data.account || data.accountNumber || "";
             if (!tempLoans.some(t => t.transactionId === transactionId)) {
                 tempLoans.push({
-                    name: data.name,
+                    name: defaultType === 'Group Loan'
+                        ? (recentGroupMemberMap[acNo] || data.name)
+                        : data.name,
                     transactionId: transactionId,
                     createdAt: data.createdAt || data.date || "",
-                    account: data.account || data.accountNumber || "",
+                    account: acNo,
                     accountType: data.accountType === 'group-loan' ? 'Group Loan' : defaultType,
                     amount: Number(data.amount || 0),
                     status: "Pending",

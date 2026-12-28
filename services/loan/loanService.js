@@ -1,6 +1,8 @@
 const admin = require("firebase-admin");
 const db = admin.firestore();
 const { getSystemDate, getISTISOString, getISTTransactionPrefix } = require('../../routes/helper/dateHelper');
+const loanCalculateService = require('./loanCalculateService');
+const { formatIteratorId, getNextIteratorValue } = require('../../utils/iteratorHelper');
 
 class LoanService {
     async getAccountTypes(bankId) {
@@ -9,37 +11,121 @@ class LoanService {
         return accountTypes.filter(type => (type === 'loan' || type === 'group-loan'));
     }
 
-    async getAllAccounts(bankId) {
-        const accountRef = db.collection(bankId).doc('accounts').collection('loan');
-        const accountSnapshot = await accountRef.get();
-        let accounts = [];
+    async getAllAccounts(bankId, employeeId, statusFilter = 'active') {
+        let isAdmin = false;
+        if (employeeId) {
+            const empSnap = await db.collection(bankId).doc('admin').collection('users').doc(employeeId).get();
+            if (empSnap.exists) {
+                const role = empSnap.data().role;
+                isAdmin = role === 'admin' || role === 'root';
+            }
+        }
+
+        let query = db.collection(bankId).doc('accounts').collection('loan');
+        if (employeeId && !isAdmin) {
+            query = query.where('associatedEmployee', '==', employeeId);
+        }
+
+        const accountSnapshot = await query.get();
+        const todayStr = new Date().toISOString().split('T')[0];
+        const normalizedFilter = ['pending', 'closed'].includes(statusFilter) ? statusFilter : 'active';
+        const memberIds = new Set();
+        const rawAccounts = [];
 
         accountSnapshot.forEach(doc => {
             const data = doc.data();
-            const isNotPendingOrRejected = !['pending', 'approve', 'reject'].includes(data.status);
-            if (!data.closed && isNotPendingOrRejected) {
-                accounts.push({
-                    accountNumber: String(doc.id),
-                    accountType: String(data.accountType || 'loan' || ""),
-                    applicants: Array.isArray(data.applicants) ? data.applicants.join(', ') : "",
-                    loanAmount: Number(data.disbursement) || Number(data.loanAmount) || Number(data.amount) || 0,
-                    disbursementDate: String(data.disbursementDate || data.loanDate || ""),
-                    totalEMI: Number(data.totalEMI || data.emiCount || 0),
-                    paidEMI: Number(data.paidEMI || 0),
-                    emiMode: String(data.planDetails?.emiMode || ""),
-                });
+            if (data.status === 'reject') return;
+
+            const isClosed = data.closed === true || data.status === 'closed';
+            const isPending = !isClosed && ['pending', 'approve'].includes(data.status);
+            const isActive = !isClosed && !isPending;
+
+            if (normalizedFilter === 'pending' && !isPending) return;
+            if (normalizedFilter === 'active' && !isActive) return;
+            if (normalizedFilter === 'closed' && !isClosed) return;
+
+            const applicantId = Array.isArray(data.applicants) && data.applicants.length > 0
+                ? String(data.applicants[0])
+                : '';
+            if (applicantId) memberIds.add(applicantId);
+
+            const planDetails = data.planDetails || {};
+            const emiSchedule = Array.isArray(data.emiSchedule) ? data.emiSchedule : [];
+            const totalEMI = Number(data.totalEMI || data.emiCount || planDetails.emiCount || 0);
+            const paidEMI = Number(data.paidEMI || 0);
+            const emiAmount = Number(data.emiAmount || 0);
+            const currentPaidTotal = Number(data.currentPaidTotal || 0);
+            const remainingBalance = (isClosed || isPending)
+                ? 0
+                : Math.max(0, parseFloat(((totalEMI * emiAmount) - currentPaidTotal).toFixed(2)));
+
+            const arrear = (isClosed || isPending)
+                ? 0
+                : parseFloat(
+                    emiSchedule
+                        .filter(e => e.dueDate < todayStr && e.status !== 'paid')
+                        .reduce((sum, e) => sum + (parseFloat(e.amount || 0) - parseFloat(e.paidAmount || 0)), 0)
+                        .toFixed(2)
+                );
+
+            let computedStatus = 'ACTIVE';
+            if (isClosed) {
+                computedStatus = 'CLOSED';
+            } else if (isPending) {
+                computedStatus = data.status === 'approve' ? 'APPROVED' : 'PENDING';
+            } else if (arrear > 0) {
+                computedStatus = 'OVERDUE';
+            } else if (emiSchedule.some(e => e.dueDate === todayStr && e.status !== 'paid')) {
+                computedStatus = 'DUE';
             }
+
+            rawAccounts.push({
+                accountNumber: String(doc.id),
+                accountType: 'loan',
+                memberId: applicantId,
+                applicants: Array.isArray(data.applicants) ? data.applicants.join(', ') : '',
+                loanAmount: Number(data.disbursement) || Number(data.loanAmount) || Number(data.amount) || 0,
+                emiAmount,
+                openingDate: String(data.disbursementDate || data.loanDate || ''),
+                disbursementDate: String(data.disbursementDate || data.loanDate || ''),
+                closedDate: String(data.closedDate || ''),
+                totalEMI,
+                paidEMI,
+                planName: String(planDetails.name || data.scheme || ''),
+                loanType: String(planDetails.type || data.loanType || 'Personal Loan'),
+                emiMode: String(planDetails.emiMode || ''),
+                remainingBalance,
+                arrear,
+                status: computedStatus,
+                name: data.applicantName || data.name || '',
+                phone: '',
+                address: '',
+            });
         });
 
-        for (let i = 0; i < accounts.length; i++) {
-            const kycInfo = await db.collection(bankId).doc('kyc').collection('member-kyc').doc(accounts[i].applicants).get();
-            if (kycInfo.exists) {
-                accounts[i].name = kycInfo.data().name;
-                accounts[i].phone = `${kycInfo.data().phone}`;
-                accounts[i].address = kycInfo.data().address;
-                accounts[i].uuid = kycInfo.data().uuid;
+        // Batch-fetch member KYC records in parallel instead of sequential N+1 reads
+        const memberMap = {};
+        await Promise.all(
+            Array.from(memberIds).map(async (mid) => {
+                const kycDoc = await db.collection(bankId).doc('kyc').collection('member-kyc').doc(mid).get();
+                if (kycDoc.exists) {
+                    memberMap[mid] = kycDoc.data();
+                }
+            })
+        );
+
+        const accounts = rawAccounts.map(acc => {
+            const kyc = memberMap[acc.memberId];
+            if (kyc) {
+                acc.name = kyc.name || acc.name;
+                acc.phone = String(kyc.phone || kyc.mobile || '');
+                acc.address = String(kyc.address || '');
+                acc.uuid = kyc.uuid || '';
             }
-        }
+            return acc;
+        });
+
+        accounts.sort((a, b) => b.accountNumber.localeCompare(a.accountNumber));
         return accounts;
     }
 
@@ -60,38 +146,88 @@ class LoanService {
             if (txData.type === 'credit') {
                 exactPaidAmount += txAmount;
             }
+            const rawCreatedAt = txData.createdAt || txData.timestamp || '';
+            const createdAtStr = rawCreatedAt && typeof rawCreatedAt.toDate === 'function'
+                ? rawCreatedAt.toDate().toISOString()
+                : String(rawCreatedAt || '');
             transactions.push({
-                date: String(txData.date),
+                date: String(txData.transactionDate || txData.entryDate || txData.date || createdAtStr || ''),
+                createdAt: createdAtStr,
                 amount: txAmount,
                 emiCount: Number(txData.paidEMI) || 0,
                 description: String(txData.narration),
                 type: String(txData.type),
                 method: String(txData.method),
+                status: String(txData.status || 'authorized'),
                 transactionId: String(doc.id),
             });
         });
 
         const accountData = accountSnapshot.data();
+        const planDetails = accountData.planDetails || {};
+        const emiSchedule = Array.isArray(accountData.emiSchedule) ? accountData.emiSchedule : [];
+        const todayStr = new Date().toISOString().split('T')[0];
+
         const currentPaidTotal = Number(accountData.currentPaidTotal) || exactPaidAmount || 0;
-        const totalEMICount = Number(accountData.totalEMI || accountData.emiCount || accountData.planDetails?.emiCount || 0);
+        const paidPrincipal = parseFloat(Number(accountData.currentPaidPrincipal || accountData.totalPaidPrincipal || 0).toFixed(2));
+        const paidInterest = parseFloat(Number(accountData.currentPaidInterest || accountData.totalPaidInterest || 0).toFixed(2));
+        const totalEMICount = Number(accountData.totalEMI || accountData.emiCount || planDetails.emiCount || 0);
+        const paidEMI = Number(accountData.paidEMI || 0);
         const emiAmount = Number(accountData.emiAmount || 0);
-        const remainingBalance = Math.max(0, parseFloat(((totalEMICount * emiAmount) - currentPaidTotal).toFixed(2)));
+        const loanAmount = Number(accountData.loanAmount) || Number(accountData.applyAmount) || Number(accountData.amount) || Number(accountData.disbursement) || 0;
+        const totalPayable = parseFloat((totalEMICount * emiAmount).toFixed(2));
+        const remainingPrincipal = Math.max(0, parseFloat((loanAmount - paidPrincipal).toFixed(2)));
+        const remainingBalance = Math.max(0, parseFloat((totalPayable - currentPaidTotal).toFixed(2)));
+
+        const arrear = parseFloat(
+            emiSchedule
+                .filter(e => e.dueDate < todayStr && e.status !== 'paid')
+                .reduce((sum, e) => sum + (parseFloat(e.amount || 0) - parseFloat(e.paidAmount || 0)), 0)
+                .toFixed(2)
+        );
+        const todayEMI = emiSchedule.find(e => e.dueDate === todayStr && e.status !== 'paid');
+        const todayDemand = todayEMI ? (parseFloat(todayEMI.amount || 0) - parseFloat(todayEMI.paidAmount || 0)) : 0;
+        const currentDemand = parseFloat((todayDemand + arrear).toFixed(2));
+        const nextEmi = emiSchedule.find(e => e.status !== 'paid');
+        const nextEmiDate = nextEmi ? nextEmi.dueDate : '-';
+
+        let overdueDays = 0;
+        const oldestUnpaid = emiSchedule.find(e => (e.status === 'unpaid' || e.status === 'partial') && e.dueDate < todayStr);
+        if (oldestUnpaid) {
+            const diff = new Date(todayStr) - new Date(oldestUnpaid.dueDate);
+            overdueDays = Math.max(0, Math.ceil(diff / (1000 * 60 * 60 * 24)));
+        }
 
         const kycInfo = await db.collection(bankId).doc('kyc').collection('member-kyc').doc(accountData.applicants[0]).get();
         
+        const emiModeStr = String(accountData.emiCollection || planDetails.emiMode || accountData.emiMode || '-');
+
         return {
             accountNumber: String(accountSnapshot.id),
-            accountType: String(accountData.accountType || 'loan' || ""),
+            accountType: String(accountData.accountType || 'loan'),
             applicants: Array.isArray(accountData.applicants) ? accountData.applicants.join(', ') : "",
+            schemeName: accountData.planName || accountData.scheme || planDetails.name || 'Personal Loan',
+            loanType: planDetails.type || accountData.loanType || '-',
             balance: Number(accountData.balance || 0),
-            loanAmount: Number(accountData.loanAmount) || Number(accountData.applyAmount) || Number(accountData.amount) || Number(accountData.disbursement) || 0,
+            loanAmount: loanAmount,
             disbursement: Number(accountData.disbursement) || 0,
-            disbursementAmount: Number(accountData.disbursement) || 0,
+            disbursementAmount: Number(accountData.disbursementAmount || accountData.disbursement || loanAmount),
             disbursementDate: String(accountData.disbursementDate || accountData.loanDate || ""),
+            openingDate: String(accountData.openingDate || accountData.loanDate || accountData.date || ""),
+            interestRate: Number(accountData.interestRate ?? planDetails.interestRate ?? planDetails.interest ?? 0),
             totalEMI: totalEMICount,
-            paidEMI: Number(accountData.paidEMI || 0),
-            emiAmount: emiAmount,
-            openingDate: String(accountData.openingDate || ""),
+            paidEMI: paidEMI,
+            installment: `₹ ${emiAmount.toFixed(2)} (${emiModeStr.toLowerCase()})`,
+            emisPaid: `${paidEMI} / ${totalEMICount}`,
+            totalPayable: totalPayable,
+            totalPaid: currentPaidTotal,
+            paidPrincipalInterest: `₹ ${paidPrincipal.toFixed(2)} / ₹ ${paidInterest.toFixed(2)}`,
+            remainingPrincipal: remainingPrincipal,
+            remainingBalance: remainingBalance,
+            currentDemand: currentDemand,
+            arrear: arrear,
+            overdueDays: overdueDays,
+            nextEmiDate: nextEmiDate,
             name: kycInfo.data().name,
             fatherName: kycInfo.data().guardian,
             dob: String(kycInfo.data().dob),
@@ -101,7 +237,6 @@ class LoanService {
             locationInfo: kycInfo.data().locationInfo || {},
             uuid: kycInfo.data().uuid,
             transactions: transactions,
-            remainingBalance: remainingBalance,
             exactPaidAmount: exactPaidAmount,
             currentPaidTotal: currentPaidTotal,
         };
@@ -170,7 +305,7 @@ class LoanService {
 
             const emiSchedule = data.emiSchedule || [];
             const nextEmi = emiSchedule.find(e => e.status !== 'paid');
-            const nextEmiDate = nextEmi ? nextEmi.dueDate : 'N/A';
+            const nextEmiDate = nextEmi ? nextEmi.dueDate : '-';
 
             const currentPaidTotal = Number(data.currentPaidTotal) || exactPaidAmount || 0;
             const totalEMICount = Number(data.totalEMI || data.emiCount || data.planDetails?.emiCount || 0);
@@ -418,6 +553,7 @@ class LoanService {
             applicableAccounts.push({
                 accountNumber: String(data.account || doc.id),
                 accountType: 'loan',
+                memberId: Array.isArray(data.applicants) && data.applicants.length > 0 ? String(data.applicants[0]) : '',
                 openingDate: String(data.openingDate || ""),
                 name: memberData.name || "",
                 phone: memberData.phone || "",
@@ -490,6 +626,7 @@ class LoanService {
                     applicableAccounts.push({
                         accountNumber: String(data.account || doc.id),
                         accountType: 'loan',
+                        memberId: String(memberList[i].id || ''),
                         openingDate: String(data.openingDate || ""),
                         name: memberList[i].name,
                         phone: memberList[i].phone,
@@ -532,14 +669,18 @@ class LoanService {
             if (!iteratorInfo.exists) throw new Error("Iterator document not found.");
             if (!planDoc.exists) throw new Error("Service plan document not found.");
 
-            const accountNumber = `${iteratorInfo.data().prefix || ""}${parseInt(iteratorInfo.data().value)}`;
+            const iteratorData = iteratorInfo.data();
+            const accountNumber = formatIteratorId(iteratorData);
             createdAccountNumber = accountNumber;
             const transactionId = piInfo.exists ? parseInt(piInfo.data().value) + 1 : getISTTransactionPrefix() + 1;
 
             const selectedPlan = planDoc.data()[schemeCode];
             if (!selectedPlan) throw new Error(`Plan "${schemeCode}" not found.`);
 
-            await t.update(iteratorRef, { value: parseInt(iteratorInfo.data().value) + 1, isUsed: true });
+            await t.update(iteratorRef, {
+                value: getNextIteratorValue(iteratorData, (parseInt(iteratorData.value, 10) || 1) + 1),
+                isUsed: true
+            });
             await t.set(piRef, { value: transactionId });
 
             const queueRef = db.collection(bankId).doc("approval-queue").collection('loan').doc(accountNumber);
@@ -636,7 +777,8 @@ class LoanService {
     }
 
     async createTransaction(bankId, reqBody) {
-        const { accountNumber, amount, description, uid, gpsLocation } = reqBody;
+        const { accountNumber, amount, description, method, bankAccountId, bankName, bankAccountNumber, uid, gpsLocation } = reqBody;
+        const normalizedMethod = (method || 'cash').toLowerCase() === 'bank' ? 'bank' : 'cash';
         const date = getSystemDate();
         const type = 'loan';
 
@@ -668,7 +810,14 @@ class LoanService {
                 phone: kycInfo.exists ? `${kycInfo.data().phone}` : "",
                 amount: Number(amount),
                 description: description,
-                method: 'cash',
+                method: normalizedMethod,
+                ...(normalizedMethod === 'bank' && bankAccountId
+                    ? {
+                        bankAccountId: String(bankAccountId),
+                        bankName: String(bankName || ''),
+                        bankAccountNumber: String(bankAccountNumber || ''),
+                    }
+                    : {}),
                 date: date,
                 createdAt: getISTISOString(),
                 type: 'credit',
@@ -677,6 +826,196 @@ class LoanService {
             });
 
             return transactionId.toString();
+        });
+    }
+
+    async getPlans(bankId, loanType = 'loan') {
+        const docType = (loanType === 'group' || loanType === 'group-loan')
+            ? 'group-loan'
+            : 'loan';
+        const mainBranchRef = db.collection('admin').doc('organization').collection('banks').doc(bankId);
+        const mainBranchSnapshot = await mainBranchRef.get();
+        const effectiveBankId = mainBranchSnapshot.exists
+            ? (mainBranchSnapshot.data().mainBranchId || bankId)
+            : bankId;
+
+        const planRef = db.collection(effectiveBankId).doc('admin').collection('service-plan').doc(docType);
+        const planSnapshot = await planRef.get();
+
+        if (!planSnapshot.exists) {
+            return [];
+        }
+
+        const planData = planSnapshot.data();
+        return Object.keys(planData).map(key => ({
+            ...planData[key],
+            id: key,
+            label: `${planData[key].name} - ${key}`,
+        }));
+    }
+
+    async findOpenLoanForMember(bankId, memberId) {
+        const idStr = String(memberId).trim();
+        if (!idStr) return null;
+
+        const [loanSnap, groupLoanSnap] = await Promise.all([
+            db.collection(bankId).doc('accounts').collection('loan')
+                .where('applicants', 'array-contains', idStr).get(),
+            db.collection(bankId).doc('accounts').collection('group-loan')
+                .where('applicants', 'array-contains', idStr).get(),
+        ]);
+
+        const checkDocs = (snap, typeLabel) => {
+            for (const doc of snap.docs) {
+                const data = doc.data();
+                if (data.closed !== true && data.status !== 'closed' && data.status !== 'reject') {
+                    return {
+                        accountNumber: doc.id,
+                        accountType: typeLabel,
+                        status: (data.status || 'active').toString(),
+                    };
+                }
+            }
+            return null;
+        };
+
+        return checkDocs(loanSnap, 'Personal Loan') || checkDocs(groupLoanSnap, 'Group Loan');
+    }
+
+    async submitLoanApplication(bankId, employeeUid, payload) {
+        const {
+            memberId,
+            amount,
+            loanDate,
+            firstEmiDate,
+            planDetails = {},
+            guarantor = {},
+            description = '',
+        } = payload;
+
+        const principal = parseFloat(amount || 0);
+        if (!memberId || !(principal > 0)) {
+            throw new Error('Member and valid loan amount are required.');
+        }
+
+        const systemDate = getSystemDate();
+        if (!firstEmiDate || firstEmiDate < systemDate) {
+            throw new Error('First EMI Date is required and cannot be in the past.');
+        }
+
+        const kycSnap = await db.collection(bankId).doc('kyc').collection('member-kyc').doc(String(memberId)).get();
+        if (!kycSnap.exists) {
+            throw new Error(`Member ${memberId} not found.`);
+        }
+        const memberData = { id: kycSnap.id, ...kycSnap.data() };
+
+        const openLoan = await this.findOpenLoanForMember(bankId, memberId);
+        if (openLoan) {
+            throw new Error(
+                `${memberData.name || memberId}-er ${openLoan.accountType} account (${openLoan.accountNumber}) akhono close hoyni.`
+            );
+        }
+
+        const tenure = parseInt(planDetails.emiCount || payload.emiCount || 0, 10);
+        const annualInterestRate = parseFloat(planDetails.interestRate || 0);
+        const rawMethod = (planDetails.calculationMethod || '').toString().toUpperCase();
+        const interestType = rawMethod === 'REDUCING' ? 'Reducing EMI' : 'Flat EMI';
+        const emiPayout = (planDetails.emiMode || 'monthly').toLowerCase();
+
+        let emiAmount = 0;
+        let principleEMI = 0;
+        let interestEMI = 0;
+        if (tenure > 0 && annualInterestRate >= 0) {
+            const calc = loanCalculateService.calculatePlan({
+                loanAmount: principal,
+                tenure,
+                annualInterestRate,
+                interestType,
+                emiPayout,
+                firstEmiDate: firstEmiDate || '',
+            });
+            emiAmount = parseFloat(calc.emiAmount || 0);
+            principleEMI = parseFloat(calc.principleEMI || 0);
+            interestEMI = parseFloat(calc.interestEMI || 0);
+        }
+
+        const charges = loanCalculateService.calculateCharges(principal, {
+            processingFeeRate: planDetails.processingFee,
+            documentationFee: planDetails.documentationFee || planDetails.legalFee,
+            insuranceFeeRate: planDetails.insuranceFeeRate,
+            gstRate: planDetails.gstRate,
+        });
+
+        const effectiveLoanDate = loanDate || systemDate;
+
+        const formData = {
+            loanDate: effectiveLoanDate,
+            accountType: 'loan',
+            memberId: String(memberId),
+            memberName: memberData.name || '',
+            uuid: memberData.uuid || '#',
+            amount: principal,
+            emiAmount,
+            principleEMI,
+            interestEMI,
+            loanTerm: tenure,
+            emiCount: tenure,
+            firstEmiDate: firstEmiDate || '',
+            planDetails,
+            guarantor,
+            deductionDetails: {
+                processingFee: parseFloat(charges.processingFee || 0),
+                documentationFee: parseFloat(charges.documentationFee || 0),
+                gst: parseFloat(charges.gst || 0),
+                insuranceAmount: parseFloat(charges.insuranceAmount || 0),
+            },
+            description: description || '',
+            associatedEmployee: memberData.associatedEmployee || employeeUid,
+        };
+
+        return await db.runTransaction(async (t) => {
+            const piRef = db.collection(bankId).doc('admin').collection('transIterator').doc(systemDate);
+            const iteratorRef = db.collection(bankId).doc('admin').collection('iterator').doc('loan');
+
+            const [piDoc, iteratorSnap] = await Promise.all([
+                t.get(piRef),
+                t.get(iteratorRef),
+            ]);
+
+            if (!iteratorSnap.exists) {
+                throw new Error('Loan account iterator not initialized in admin settings.');
+            }
+
+            const transactionId = piDoc.exists
+                ? parseInt(piDoc.data().value, 10) + 1
+                : getISTTransactionPrefix(systemDate) + 1;
+
+            const iteratorData = iteratorSnap.data();
+            const accountNumber = formatIteratorId(iteratorData);
+            const nextValue = getNextIteratorValue(iteratorData, (parseInt(iteratorData.value, 10) || 1) + 1);
+
+            t.set(piRef, { value: transactionId });
+            t.update(iteratorRef, { value: nextValue, isUsed: true });
+
+            const accountRef = db.collection(bankId).doc('accounts').collection('loan').doc(accountNumber);
+            t.set(accountRef, {
+                formData,
+                account: accountNumber,
+                documents: [],
+                status: 'pending',
+                applicants: [String(memberId)],
+                applyAmount: principal,
+                closed: false,
+                memberData,
+                associatedEmployee: memberData.associatedEmployee || employeeUid,
+                loanDate: effectiveLoanDate,
+                createdAt: getISTISOString(),
+                createdBy: employeeUid,
+                isUpdated: false,
+                description: description || '',
+            });
+
+            return { accountNumber };
         });
     }
 

@@ -77,6 +77,22 @@ class UtilsService {
             totalGroupLoanAmount
         };
     }
+
+    async getBankAccounts(bankId) {
+        const snapshot = await db.collection(bankId).doc('admin').collection('bank_accounts').get();
+        const accounts = [];
+        snapshot.forEach(doc => {
+            const data = doc.data() || {};
+            accounts.push({
+                id: data.id || doc.id,
+                bankName: data.bankName || '',
+                accountNumber: data.accountNumber || '',
+                ifsc: data.ifsc || '',
+                branchName: data.branchName || '',
+            });
+        });
+        return accounts;
+    }
 }
 
 module.exports = new UtilsService();
